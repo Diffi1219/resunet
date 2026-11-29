@@ -12,7 +12,7 @@ from albumentations.pytorch import ToTensorV2
 from osgeo import gdal
 
 from src.config_io import load_yaml_config
-from src.experiment import config_path_for, configure_work_dir, experiment_logger, select_work_dir
+from src.experiment import config_path_for, configure_test_work_dir, experiment_logger, select_work_dir
 from src.mask_metrics import MaskEvaluator
 from src.training.checkpoint import best_checkpoint_path, latest_checkpoint_path, resolve_resume_path
 from src.training.factories import build_model
@@ -135,7 +135,7 @@ def load_model_state(model: torch.nn.Module, model_path: str, device: torch.devi
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="PV segmentation inference")
     parser.add_argument("--config", type=str, help="Training YAML config")
-    parser.add_argument("--work-dir", type=str, help="Experiment directory containing config.yaml and weights")
+    parser.add_argument("--work-dir", type=str, help="Training directory containing config.yaml and weights")
     parser.add_argument("--model-path", type=str, default=None, help="Path to model/checkpoint file")
     parser.add_argument(
         "--checkpoint-type",
@@ -165,14 +165,14 @@ def predict() -> None:
     args = build_arg_parser().parse_args()
     config_path = config_path_for(args.config, args.work_dir)
     train_cfg = load_yaml_config(config_path)
-    work_dir = select_work_dir(train_cfg, config_path, args.work_dir)
-    configure_work_dir(train_cfg, work_dir)
-    with experiment_logger(work_dir, "predict") as logger:
+    train_dir = select_work_dir(train_cfg, config_path, args.work_dir)
+    test_dir = configure_test_work_dir(train_cfg, train_dir)
+    with experiment_logger(test_dir, "predict") as logger:
         logger.info("Configuration: %s", config_path)
-        run_prediction(args, train_cfg, logger)
+        run_prediction(args, train_cfg, logger, separate_test_dir=test_dir != train_dir)
 
 
-def run_prediction(args, train_cfg, logger) -> None:
+def run_prediction(args, train_cfg, logger, *, separate_test_dir=False) -> None:
     from torch.utils.tensorboard import SummaryWriter
 
     model_cfg = train_cfg.get("model", {}) #模型参数
@@ -251,8 +251,10 @@ def run_prediction(args, train_cfg, logger) -> None:
         return
 
     tb_dir = train_cfg.get("tensorboard", {}).get("log_dir", "runs")
+    if not separate_test_dir:
+        tb_dir = os.path.join(tb_dir, "test")
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-    log_dir = os.path.join(tb_dir, "test", f"{Path(model_path).stem}_{timestamp}")
+    log_dir = os.path.join(tb_dir, f"{Path(model_path).stem}_{timestamp}")
     logger.info("TensorBoard log directory: %s", log_dir)
     with SummaryWriter(log_dir=log_dir) as writer, torch.no_grad():
         for idx, img_name in enumerate(test_images, start=1):

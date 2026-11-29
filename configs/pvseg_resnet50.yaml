@@ -1,10 +1,12 @@
 work_dir_root: work_dir
+work_dir: work_dir/pvseg_resnet50/train
+test_work_dir: work_dir/pvseg_resnet50/test
 
 model:
   name: ResNet50UNet
   in_channels: 3
   out_channels: 1
-  encoder_weights: C:/ZZworkspace/zyworkspace/project/weights/cv/resnet/resnet50-11ad3fa6.pth
+  encoder_weights: E:\zyworkspace\project\weights\cv\resnet\resnet50-11ad3fa6.pth
 
 loss:
   name: MixedLoss
@@ -32,11 +34,11 @@ runtime:
   amp: false
 
 data:
-  train_img: C:/ZZworkspace/zyworkspace/project/datasets/dis/General/train/image
-  train_mask: C:/ZZworkspace/zyworkspace/project/datasets/dis/General/train/label
-  val_img: C:/ZZworkspace/zyworkspace/project/datasets/dis/General/val/image
-  val_mask: C:/ZZworkspace/zyworkspace/project/datasets/dis/General/val/label
-  test_img: C:/ZZworkspace/zyworkspace/project/datasets/dis/General/test/image
+  train_img: E:\zyworkspace\project\datasets\dis\General\train\image
+  train_mask: E:\zyworkspace\project\datasets\dis\General\train\label
+  val_img: E:\zyworkspace\project\datasets\dis\General\val\image
+  val_mask: E:\zyworkspace\project\datasets\dis\General\val\label
+  test_img: E:\zyworkspace\project\datasets\dis\General\test\image
   channel_order: auto
 
 checkpoint:
@@ -66,7 +68,7 @@ predict:
 
 evaluate:
   pred_dir: predictions
-  true_dir: C:/ZZworkspace/zyworkspace/project/datasets/dis/General/test/label
+  true_dir: E:\zyworkspace\project\datasets\dis\General\test\label
   pred_suffix: _pred.tif
   true_suffix: .tif
   empty_policy: skip

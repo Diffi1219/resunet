@@ -6,6 +6,15 @@ from pathlib import Path
 from tempfile import mkdtemp
 
 
+_WORK_DIR_PATHS = (
+    ("checkpoint", "save_dir", "weights"),
+    ("predict", "output_dir", "predictions"),
+    ("evaluate", "pred_dir", "predictions"),
+    ("visualization", "save_dir", "vis_data/vis_image"),
+    ("tensorboard", "log_dir", "vis_data/tensorboard"),
+)
+
+
 def config_path_for(config_path, work_dir):
     if config_path is not None:
         return config_path
@@ -13,7 +22,7 @@ def config_path_for(config_path, work_dir):
         archived = Path(work_dir) / "config.yaml"
         if archived.is_file():
             return str(archived)
-    return "configs/train_default.yaml"
+    return "configs/pvseg_resnet50.yaml"
 
 
 def select_work_dir(config, source_config, override=None, *, training=False):
@@ -39,18 +48,33 @@ def configure_work_dir(config, work_dir):
         return
     previous = config.get("work_dir")
     config["work_dir"] = work_dir.as_posix()
-    for section, key, default in (
-        ("checkpoint", "save_dir", "weights"),
-        ("predict", "output_dir", "predictions"),
-        ("evaluate", "pred_dir", "predictions"),
-        ("visualization", "save_dir", "vis_data/vis_image"),
-        ("tensorboard", "log_dir", "vis_data/tensorboard"),
-    ):
+    for section, key, default in _WORK_DIR_PATHS:
         target = config.setdefault(section, {})
         path = Path(target.get(key, default))
         if previous and path.is_absolute() and path.is_relative_to(previous):
             path = path.relative_to(previous)
         target[key] = (work_dir / path).as_posix()
+
+
+def configure_test_work_dir(config, train_dir):
+    configure_work_dir(config, train_dir)
+    configured_test_dir = config.get("test_work_dir")
+    if configured_test_dir:
+        test_dir = Path(configured_test_dir).resolve()
+    elif train_dir is not None and train_dir.name.lower() == "train":
+        test_dir = train_dir.with_name("test")
+    else:
+        return train_dir
+
+    for section, key, default in _WORK_DIR_PATHS:
+        if section == "checkpoint":
+            continue
+        target = config.setdefault(section, {})
+        path = Path(target.get(key, default))
+        if train_dir is not None and path.is_relative_to(train_dir):
+            path = path.relative_to(train_dir)
+        target[key] = (test_dir / path).as_posix()
+    return test_dir
 
 
 def save_config(config, work_dir):

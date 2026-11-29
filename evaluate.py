@@ -8,7 +8,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from src.config_io import load_yaml_config
-from src.experiment import config_path_for, configure_work_dir, experiment_logger, select_work_dir
+from src.experiment import config_path_for, configure_test_work_dir, experiment_logger, select_work_dir
 from src.mask_metrics import MaskEvaluator, read_single_band
 
 
@@ -26,7 +26,7 @@ def resolve_true_name(pred_name: str, pred_suffix: str, true_suffix: str) -> str
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Evaluate prediction masks")
     parser.add_argument("--config", type=str, help="Training YAML config")
-    parser.add_argument("--work-dir", type=str, help="Experiment directory containing config.yaml and predictions")
+    parser.add_argument("--work-dir", type=str, help="Training directory containing config.yaml")
     parser.add_argument("--pred-dir", type=str, default=None, help="Prediction directory")
     parser.add_argument("--true-dir", type=str, default=None, help="Ground-truth label directory")
     parser.add_argument("--pred-suffix", type=str, default=None, help="Prediction file suffix")
@@ -100,9 +100,9 @@ def evaluate_predictions() -> None:
     args = build_arg_parser().parse_args()
     config_path = config_path_for(args.config, args.work_dir)
     train_cfg = load_yaml_config(config_path)
-    work_dir = select_work_dir(train_cfg, config_path, args.work_dir)
-    configure_work_dir(train_cfg, work_dir)
-    with experiment_logger(work_dir, "evaluate") as logger:
+    train_dir = select_work_dir(train_cfg, config_path, args.work_dir)
+    test_dir = configure_test_work_dir(train_cfg, train_dir)
+    with experiment_logger(test_dir, "evaluate") as logger:
         logger.info("Configuration: %s", config_path)
         run_evaluation(args, train_cfg, logger)
 
