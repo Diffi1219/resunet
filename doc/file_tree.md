@@ -55,8 +55,8 @@ rs_Project_temp/
 │   └── .reprocess_manifest.json
 │
 ├── weights/
-│   ├── pvseg_best.pth        # 验证集最优权重
-│   └── pvseg_latest.pth      # 最新 epoch 权重
+│   ├── pvseg_best_epoch_0001_step_00000110.pth  # 验证集最优权重
+│   └── pvseg_epoch_0002_step_00000220.pth       # 最近 epoch 权重示例
 │
 ├── visuals/                  # 各实验的可视化输出（loss 曲线、评估样例图）
 │   ├── pvseg/                # 基线实验

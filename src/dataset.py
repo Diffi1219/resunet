@@ -46,12 +46,12 @@ class PVSegDataset(Dataset):
         self.transform = transform
         self.channel_order = channel_order
         self.in_channels = int(in_channels)
-        self.images = sorted(os.listdir(image_dir))
+        self.images = sorted(name for name in os.listdir(image_dir) if name.lower().endswith((".tif", ".tiff")))
 
     def __len__(self):
         return len(self.images)
 
-    def __getitem__(self, index):
+    def read_pair(self, index):
         img_path = os.path.join(self.image_dir, self.images[index])
         mask_path = os.path.join(self.mask_dir, self.images[index])
 
@@ -101,9 +101,12 @@ class PVSegDataset(Dataset):
         mask = mask_ds.ReadAsArray() # 掩码通常是单通道的 (H, W)
         mask_ds = None
         
-        # 神经网络在计算 BCE Loss 时，要求标签是 float32 格式
-        mask = mask.astype(np.float32)
+        # BCE 需要值为 0 或 1 的 float32 标签，也兼容 0/255 掩码。
+        mask = (mask > 0).astype(np.float32)
+        return image, mask
 
+    def __getitem__(self, index):
+        image, mask = self.read_pair(index)
         # ==========================================
         # 3. 执行数据增强
         # ==========================================

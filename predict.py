@@ -1,6 +1,8 @@
 import argparse
 import os
-from typing import Dict, Optional
+from datetime import datetime
+from pathlib import Path
+from typing import Dict
 
 import albumentations as A
 import cv2
@@ -10,6 +12,9 @@ from albumentations.pytorch import ToTensorV2
 from osgeo import gdal
 
 from src.config_io import load_yaml_config
+from src.experiment import config_path_for, configure_work_dir, experiment_logger, select_work_dir
+from src.mask_metrics import MaskEvaluator
+from src.training.checkpoint import best_checkpoint_path, latest_checkpoint_path, resolve_resume_path
 from src.training.factories import build_model
 from src.training.rgb_check import inspect_training_channel_order, resolve_channel_order
 
@@ -102,8 +107,11 @@ def choose_model_weights_path(args, train_cfg: Dict) -> str:
     mode = args.checkpoint_type.lower()
 
     if mode == "latest":
-        return os.path.join(save_dir, f"{save_prefix}_latest.pth")
-    return os.path.join(save_dir, f"{save_prefix}_best.pth")
+        latest = resolve_resume_path(
+            resume_path=None, auto_resume=True, save_dir=save_dir, save_prefix=save_prefix
+        )
+        return latest or latest_checkpoint_path(save_dir, save_prefix)
+    return best_checkpoint_path(save_dir, save_prefix)
 
 
 def load_model_state(model: torch.nn.Module, model_path: str, device: torch.device) -> Dict:
@@ -112,11 +120,12 @@ def load_model_state(model: torch.nn.Module, model_path: str, device: torch.devi
 
     payload = torch.load(model_path, map_location=device)
 
-    info = {"from_checkpoint": False, "epoch": None}
+    info = {"from_checkpoint": False, "epoch": None, "global_step": None}
     if isinstance(payload, dict) and "model_state_dict" in payload:
         model.load_state_dict(payload["model_state_dict"])
         info["from_checkpoint"] = True
         info["epoch"] = payload.get("epoch")
+        info["global_step"] = payload.get("global_step")
     else:
         model.load_state_dict(payload)
 
@@ -125,7 +134,8 @@ def load_model_state(model: torch.nn.Module, model_path: str, device: torch.devi
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="PV segmentation inference")
-    parser.add_argument("--config", type=str, default="configs/train_default.yaml", help="Training YAML config")
+    parser.add_argument("--config", type=str, help="Training YAML config")
+    parser.add_argument("--work-dir", type=str, help="Experiment directory containing config.yaml and weights")
     parser.add_argument("--model-path", type=str, default=None, help="Path to model/checkpoint file")
     parser.add_argument(
         "--checkpoint-type",
@@ -135,7 +145,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
 
     parser.add_argument("--input-dir", type=str, default=None, help="Input tif directory")
-    parser.add_argument("--output-dir", type=str, default=None, help="Output prediction directory")
+    parser.add_argument("--output-dir", type=str, default=None, help="Explicitly export GeoTIFF masks to this directory")
+    parser.add_argument("--true-dir", type=str, help="Ground-truth directory for test metrics")
 
     parser.add_argument("--model", type=str, default=None, help="Model name override")
     parser.add_argument("--in-channels", type=int, default=None, help="Input channels override")
@@ -152,12 +163,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def predict() -> None:
     args = build_arg_parser().parse_args()
-    train_cfg = load_yaml_config(args.config)
+    config_path = config_path_for(args.config, args.work_dir)
+    train_cfg = load_yaml_config(config_path)
+    work_dir = select_work_dir(train_cfg, config_path, args.work_dir)
+    configure_work_dir(train_cfg, work_dir)
+    with experiment_logger(work_dir, "predict") as logger:
+        logger.info("Configuration: %s", config_path)
+        run_prediction(args, train_cfg, logger)
+
+
+def run_prediction(args, train_cfg, logger) -> None:
+    from torch.utils.tensorboard import SummaryWriter
 
     model_cfg = train_cfg.get("model", {}) #模型参数
     data_cfg = train_cfg.get("data", {}) #数据参数
     runtime_cfg = train_cfg.get("runtime", {}) #运行时参数
     predict_cfg = train_cfg.get("predict", {}) #推理参数
+    eval_cfg = train_cfg.get("evaluate", {})
 
     model_name = args.model or model_cfg.get("name", "ResNet34UNet")
     in_channels = int(args.in_channels or model_cfg.get("in_channels", 3))
@@ -175,8 +197,21 @@ def predict() -> None:
 
     model_path = choose_model_weights_path(args, train_cfg)
     input_dir = args.input_dir or predict_cfg.get("input_dir") or data_cfg.get("test_img", "data/dataset/test/image")
-    output_dir = args.output_dir or predict_cfg.get("output_dir", "data/predictions")
-    os.makedirs(output_dir, exist_ok=True)
+    output_dir = args.output_dir
+    if output_dir is None and predict_cfg.get("save_masks", False):
+        output_dir = predict_cfg.get("output_dir", "data/predictions")
+    if output_dir:
+        os.makedirs(output_dir, exist_ok=True)
+
+    true_dir = args.true_dir
+    if true_dir is None and args.input_dir is None:
+        true_dir = eval_cfg.get("true_dir")
+    evaluator = None
+    if true_dir:
+        if not os.path.isdir(true_dir):
+            raise FileNotFoundError(f"Ground-truth directory not found: {true_dir}")
+        evaluator = MaskEvaluator(true_dir, eval_cfg.get("empty_policy", "skip"), eval_cfg.get("verbose", False), logger)
+    true_suffix = eval_cfg.get("true_suffix", ".tif")
 
     threshold = args.threshold if args.threshold is not None else float(predict_cfg.get("threshold", 0.5))
     no_morphology = args.no_morphology
@@ -190,30 +225,41 @@ def predict() -> None:
     detected = report.get("detected_order") if report.get("status") == "ok" else None
     applied_order = resolve_channel_order(channel_order_cfg, detected)
 
-    print(f"[推理配置] model={model_name} | in={in_channels} out={out_channels} | device={device}")
-    print(f"[推理配置] model_path={model_path} | input={input_dir} | output={output_dir}")
-    print(f"[通道策略] configured={channel_order_cfg} | detected={detected} | applied={applied_order}")
+    logger.info("Test model: %s, in_channels: %d, out_channels: %d, device: %s",
+                model_name, in_channels, out_channels, device)
+    logger.info("Checkpoint: %s, input: %s, threshold: %.4f", model_path, input_dir, threshold)
+    if output_dir:
+        logger.info("GeoTIFF export directory: %s", output_dir)
+    if evaluator is not None:
+        logger.info("Ground-truth labels: %s", true_dir)
+    logger.info("Channel order: configured=%s, detected=%s, applied=%s", channel_order_cfg, detected, applied_order)
 
-    model = build_model(model_name, in_channels=in_channels, out_channels=out_channels)
+    model = build_model(model_name, in_channels=in_channels, out_channels=out_channels, pretrained=False)
     info = load_model_state(model, model_path, device)
     model.to(device)
     model.eval()
 
     if info["from_checkpoint"]:
-        print(f"[权重加载] checkpoint 模式 | epoch={info['epoch']}")
+        logger.info("Loaded checkpoint, epoch index: %s, training step: %s", info["epoch"], info["global_step"])
     else:
-        print("[权重加载] raw state_dict 模式")
+        logger.info("Loaded model state dict")
 
     transform = get_test_transform(in_channels)
     test_images = list_test_images(input_dir)
-    print(f"[开始推理] total_images={len(test_images)}")
+    logger.info("Test images: %d", len(test_images))
+    if not test_images:
+        return
 
-    with torch.no_grad():
+    tb_dir = train_cfg.get("tensorboard", {}).get("log_dir", "runs")
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    log_dir = os.path.join(tb_dir, "test", f"{Path(model_path).stem}_{timestamp}")
+    logger.info("TensorBoard log directory: %s", log_dir)
+    with SummaryWriter(log_dir=log_dir) as writer, torch.no_grad():
         for idx, img_name in enumerate(test_images, start=1):
             img_path = os.path.join(input_dir, img_name)
             result = read_image_with_geo(img_path)
             if result is None:
-                print(f"[跳过] 无法读取影像: {img_path}")
+                logger.warning("Could not read image: %s", img_path)
                 continue
 
             image_chw, proj, geotransform = result
@@ -221,17 +267,21 @@ def predict() -> None:
 
             tensor_img = transform(image=image_hwc)["image"].unsqueeze(0).to(device)
             logits = model(tensor_img)
-            probs = torch.sigmoid(logits)
-            preds = (probs > threshold).float()
-
-            pred_mask = preds.squeeze().cpu().numpy()
-            pred_mask = (pred_mask * 255).astype(np.uint8)
+            pred_mask = (logits[0, 0].sigmoid() > threshold).cpu().numpy().astype(np.uint8) * 255
             if not no_morphology:
                 pred_mask = apply_morphology(pred_mask, kernel_size=max(1, morph_kernel))
 
-            save_path = os.path.join(output_dir, img_name.replace(".tif", "_pred.tif").replace(".tiff", "_pred.tif"))
-            save_mask_as_tif(save_path, pred_mask, proj, geotransform)
-            print(f"[{idx}/{len(test_images)}] ✅ {save_path}")
+            stem = Path(img_name).stem
+            writer.add_image("test/predictions", pred_mask, idx, dataformats="HW")
+            if evaluator is not None:
+                evaluator.update(pred_mask, f"{stem}{true_suffix}")
+            if output_dir:
+                save_mask_as_tif(os.path.join(output_dir, f"{stem}_pred.tif"), pred_mask, proj, geotransform)
+            logger.info("Iter(test) [%d/%d]  image: %s", idx, len(test_images), img_name)
+
+        if evaluator is not None:
+            for name, score in evaluator.summarize(len(test_images)).items():
+                writer.add_scalar(f"test/{name}", score, info["global_step"] or 0)
 
 
 if __name__ == "__main__":

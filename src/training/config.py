@@ -3,6 +3,9 @@ import copy
 import os
 from typing import Any, Dict, Optional
 
+from src.experiment import config_path_for
+from src.training.lr_schedule import SCHEDULER_NAMES
+
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "model": {
@@ -19,6 +22,11 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "lr": 1e-4,
         "weight_decay": 0.0,
         "momentum": 0.9,
+    },
+    "scheduler": {
+        "name": "constant",
+        "min_lr": 1e-6,
+        "log_strength": 9.0,
     },
     "train": {
         "epochs": 50,
@@ -89,16 +97,20 @@ def _load_yaml(path: str) -> Dict[str, Any]:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="PV segmentation training")
-    parser.add_argument("--config", type=str, default="configs/train_default.yaml", help="YAML config path")
+    parser.add_argument("--config", type=str, help="YAML config path (defaults to the experiment config when available)")
+    parser.add_argument("--work-dir", type=str, help="Experiment directory for configurations and outputs")
 
     parser.add_argument("--model", type=str, default=None, help="Model name, e.g. UNet or ResNet34UNet")
     parser.add_argument("--in-channels", type=int, default=None, help="Model input channels")
     parser.add_argument("--out-channels", type=int, default=None, help="Model output channels")
+    parser.add_argument("--encoder-weights", type=str, default=None, help="Local ResNet50 encoder weights")
     parser.add_argument("--loss", type=str, default=None, help="Loss name, e.g. MixedLoss or BCEWithLogits")
     parser.add_argument("--loss-alpha", type=float, default=None, help="Alpha for MixedLoss")
     parser.add_argument("--optimizer", type=str, default=None, help="Optimizer name, e.g. AdamW or SGD")
 
     parser.add_argument("--lr", type=float, default=None, help="Learning rate")
+    parser.add_argument("--scheduler", choices=SCHEDULER_NAMES, help="Learning rate schedule")
+    parser.add_argument("--min-lr", type=float, help="Final learning rate for cosine or log decay")
     parser.add_argument("--weight-decay", type=float, default=None, help="Weight decay")
     parser.add_argument("--momentum", type=float, default=None, help="Momentum for SGD")
 
@@ -148,13 +160,17 @@ def _set_if_not_none(config: Dict[str, Any], section: str, key: str, value: Any)
 def load_config(args: argparse.Namespace) -> Dict[str, Any]:
     config = copy.deepcopy(DEFAULT_CONFIG)
 
-    if args.config:
-        yaml_cfg = _load_yaml(args.config)
+    config_path = config_path_for(args.config, args.work_dir)
+    if config_path:
+        yaml_cfg = _load_yaml(config_path)
         _deep_update(config, yaml_cfg)
 
     _set_if_not_none(config, "model", "name", args.model)
     _set_if_not_none(config, "model", "in_channels", args.in_channels)
     _set_if_not_none(config, "model", "out_channels", args.out_channels)
+    _set_if_not_none(config, "model", "encoder_weights", args.encoder_weights)
+    if args.model and args.model.lower() not in {"resnet50unet", "resnet50_unet"} and args.encoder_weights is None:
+        config["model"].pop("encoder_weights", None)
     _set_if_not_none(config, "loss", "name", args.loss)
     _set_if_not_none(config, "loss", "alpha", args.loss_alpha)
 
@@ -162,6 +178,8 @@ def load_config(args: argparse.Namespace) -> Dict[str, Any]:
     _set_if_not_none(config, "optimizer", "lr", args.lr)
     _set_if_not_none(config, "optimizer", "weight_decay", args.weight_decay)
     _set_if_not_none(config, "optimizer", "momentum", args.momentum)
+    _set_if_not_none(config, "scheduler", "name", args.scheduler)
+    _set_if_not_none(config, "scheduler", "min_lr", args.min_lr)
 
     _set_if_not_none(config, "train", "epochs", args.epochs)
     _set_if_not_none(config, "train", "batch_size", args.batch_size)

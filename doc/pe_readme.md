@@ -3,16 +3,16 @@ reprocessed
 
 predict
 
-# 默认：从 configs/train_default.yaml 读取配置，
-# 并自动找 weights/{save_prefix}_best.pth
-python predict.py
+# 从试验目录读取配置，并自动选择最佳 checkpoint
+python predict.py --work-dir work_dir/pvseg_run01
 
 # 用 latest 断点权重推理
-python predict.py --checkpoint-type latest
+python predict.py --work-dir work_dir/pvseg_run01 --checkpoint-type latest
 
 # 显式指定权重和输入输出目录
 python predict.py \
-  --model-path weights/pvseg_best.pth \
+  --work-dir work_dir/pvseg_run01 \
+  --model-path work_dir/pvseg_run01/weights/pvseg_best_epoch_0001_step_00000110.pth \
   --input-dir data/dataset/val/image \
   --output-dir data/predictions_val
 

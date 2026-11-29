@@ -29,6 +29,7 @@
 /visualizations/
 /predictions*/
 /outputs/
+/work_dir/
 /results/
 /runs/
 /logs/

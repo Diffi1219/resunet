@@ -33,16 +33,18 @@ class MixedLoss(nn.Module):
         return self.alpha * self.bce(pred, target) + (1.0 - self.alpha) * self.dice(pred, target)
 
 
-def build_model(name: str, in_channels: int, out_channels: int) -> nn.Module:
+def build_model(name: str, in_channels: int, out_channels: int, *, pretrained=True, encoder_weights=None) -> nn.Module:
     key = name.lower()
+    if key in {"resnet50unet", "resnet50_unet"}:
+        return ResNet50UNet(in_channels, out_channels, pretrained=pretrained, encoder_weights=encoder_weights)
+    if pretrained and encoder_weights:
+        raise ValueError("model.encoder_weights is only supported by ResNet50UNet")
     if key == "unet":
         return UNet(in_channels=in_channels, out_channels=out_channels)
     if key in {"resnet34unet", "resnet34_unet"}:
-        return ResNet34UNet(in_channels=in_channels, out_channels=out_channels)
-    if key in {"resnet50unet", "resnet50_unet"}:
-        return ResNet50UNet(in_channels=in_channels, out_channels=out_channels)
+        return ResNet34UNet(in_channels, out_channels, pretrained=pretrained)
     if key in {"resnet101unet", "resnet101_unet"}:
-        return ResNet101UNet(in_channels=in_channels, out_channels=out_channels)
+        return ResNet101UNet(in_channels, out_channels, pretrained=pretrained)
     raise ValueError(f"Unknown model name: {name}")
 
 

@@ -1,0 +1,104 @@
+work_dir_root: work_dir
+
+model:
+  name: ResNet50UNet
+  in_channels: 3
+  out_channels: 1
+  encoder_weights: C:/ZZworkspace/zyworkspace/project/weights/cv/resnet/resnet50-11ad3fa6.pth
+
+loss:
+  name: MixedLoss
+  alpha: 0.5
+
+optimizer:
+  name: AdamW
+  lr: 0.0001
+  weight_decay: 0.0
+  momentum: 0.9
+
+scheduler:
+  name: cosine  # constant, cosine or log
+  min_lr: 0.000001
+  log_strength: 9.0  # Used by log decay.
+
+train:
+  epochs: 50
+  batch_size: 8
+  num_workers: 2
+  seed: 42
+
+runtime:
+  device: cuda:0
+  amp: false
+
+data:
+  train_img: C:/ZZworkspace/zyworkspace/project/datasets/dis/General/train/image
+  train_mask: C:/ZZworkspace/zyworkspace/project/datasets/dis/General/train/label
+  val_img: C:/ZZworkspace/zyworkspace/project/datasets/dis/General/val/image
+  val_mask: C:/ZZworkspace/zyworkspace/project/datasets/dis/General/val/label
+  test_img: C:/ZZworkspace/zyworkspace/project/datasets/dis/General/test/image
+  channel_order: auto
+
+checkpoint:
+  save_dir: weights
+  save_prefix: pvseg
+  auto_resume: true
+
+distributed:
+  enabled: false
+  backend: gloo
+  world_size: 1
+  rank: 0
+  local_rank: 0
+  master_addr: 127.0.0.1
+  master_port: "29500"
+  find_unused_parameters: false
+
+predict:
+  input_dir: null  # Falls back to data.test_img.
+  save_masks: false  # Predictions go to TensorBoard by default.
+  output_dir: predictions
+  threshold: 0.5
+  checkpoint_type: best
+  model_path: null
+  no_morphology: true
+  morph_kernel: 5
+
+evaluate:
+  pred_dir: predictions
+  true_dir: C:/ZZworkspace/zyworkspace/project/datasets/dis/General/test/label
+  pred_suffix: _pred.tif
+  true_suffix: .tif
+  empty_policy: skip
+  verbose: false
+
+validation:
+  threshold: 0.5
+
+tensorboard:
+  enabled: true
+  log_dir: vis_data/tensorboard
+  log_every: 50
+
+visualization:
+  save_dir: vis_data/vis_image
+  fixed_samples:
+    - F47Mosaic_F47D001008_00000018
+    - F48Mosaic_F48D001002_00000043
+    - F48Mosaic_F48D002001_00000057
+    - F48Mosaic_F48D002003_00000091
+
+reprocess:
+  data_root: data
+  output_dataset_dir: /home/diffi/workspace/project/datasets/dis/general_old
+  label_shp_roots:
+    - data/guangfu
+  patch_size: 512
+  overlap: 0
+  background_keep_ratio: 0.0
+  max_workers: null
+  random_seed: 42
+  train_ratio: 0.7
+  test_ratio: 0.2
+  val_ratio: 0.1
+  clean_output_dirs: true

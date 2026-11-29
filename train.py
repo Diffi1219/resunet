@@ -1,6 +1,10 @@
+import json
 import os
 import random
-from typing import Dict, List, Optional, Tuple
+from contextlib import ExitStack
+from datetime import datetime
+from time import perf_counter
+from typing import Dict, List
 
 import matplotlib
 matplotlib.use("Agg")
@@ -11,18 +15,20 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
-from tqdm import tqdm
 
 from src.dataset import PVSegDataset, get_transforms
+from src.experiment import config_path_for, configure_work_dir, experiment_logger, save_config, select_work_dir
 from src.training.checkpoint import (
     load_checkpoint,
     resolve_resume_path,
     save_checkpoint,
 )
-from src.training.config import parse_and_load_config
+from src.training.config import build_arg_parser, load_config
 from src.training.distributed import cleanup_distributed, init_distributed, is_main_process
 from src.training.factories import build_loss, build_model, build_optimizer
+from src.training.lr_schedule import UpdateLRSchedule, build_lr_schedule
 from src.training.rgb_check import inspect_training_channel_order, resolve_channel_order
+from src.training.validation import resolve_fixed_samples, save_pred_samples, validate_one_epoch
 
 
 def set_seed(seed: int) -> None:
@@ -45,16 +51,16 @@ def pick_device(config: Dict, dist_info: Dict) -> torch.device:
     return torch.device("cpu")
 
 
-def maybe_report_channel_order(config: Dict, main_process: bool) -> str:
+def maybe_report_channel_order(config: Dict, logger) -> str:
     report = inspect_training_channel_order(config["data"]["train_img"])
     configured = config["data"].get("channel_order", "auto")
 
     if report.get("status") == "ok":
         detected = report.get("detected_order")
         resolved = resolve_channel_order(configured, detected)
-        if main_process:
-            print(
-                "[RGB检查] "
+        if logger is not None:
+            logger.info(
+                "RGB "
                 f"sample={report.get('image_path')} | "
                 f"bands={report.get('raster_count')} | "
                 f"interp={report.get('color_interpretations')} | "
@@ -63,8 +69,8 @@ def maybe_report_channel_order(config: Dict, main_process: bool) -> str:
             )
         return resolved
 
-    if main_process:
-        print(f"[RGB检查] {report.get('message', 'unknown error')}")
+    if logger is not None:
+        logger.warning("RGB %s", report.get("message", "unknown error"))
     return "rgb" if configured == "auto" else configured
 
 
@@ -85,6 +91,8 @@ def build_dataloaders(config: Dict, dist_info: Dict, channel_order: str):
         channel_order=channel_order,
         in_channels=in_channels,
     )
+    if not len(train_ds) or not len(val_ds):
+        raise ValueError("Training and validation directories must each contain GeoTIFF images")
 
     num_workers = int(config["train"].get("num_workers", 0))
     batch_size = int(config["train"]["batch_size"])
@@ -106,13 +114,7 @@ def build_dataloaders(config: Dict, dist_info: Dict, channel_order: str):
             shuffle=True,
             drop_last=False,
         )
-        val_sampler = DistributedSampler(
-            val_ds,
-            num_replicas=dist_info["world_size"],
-            rank=dist_info["rank"],
-            shuffle=False,
-            drop_last=False,
-        )
+        val_sampler = range(dist_info["rank"], len(val_ds), dist_info["world_size"])
 
     train_loader = DataLoader(
         train_ds,
@@ -144,15 +146,19 @@ def train_one_epoch(
     criterion: torch.nn.Module,
     device: torch.device,
     epoch: int,
-    total_epochs: int,
-    main_process: bool,
     dist_enabled: bool,
+    global_step: int,
+    log_every: int,
+    lr_schedule: UpdateLRSchedule,
+    logger=None,
+    writer=None,
+    scalar_log=None,
 ) -> float:
     model.train()
     running = 0.0
 
-    iterator = tqdm(loader, leave=True) if main_process else loader
-    for images, masks in iterator:
+    started = perf_counter()
+    for iteration, (images, masks) in enumerate(loader, start=1):
         images = images.to(device, non_blocking=True)
         masks = masks.to(device, non_blocking=True)
 
@@ -160,41 +166,36 @@ def train_one_epoch(
         outputs = model(images)
         loss = criterion(outputs, masks)
         loss.backward()
+        step = global_step + iteration
+        lr = lr_schedule.lr_at(step - 1)
+        for group in optimizer.param_groups:
+            group["lr"] = lr
         optimizer.step()
 
-        running += loss.item()
-        if main_process:
-            iterator.set_description(f"Epoch [{epoch + 1}/{total_epochs}] train")
-            iterator.set_postfix(loss=loss.item())
+        batch_loss = loss.item()
+        running += batch_loss
+        if logger is not None and (step % log_every == 0 or iteration == len(loader)):
+            seconds = (perf_counter() - started) / iteration
+            logger.info("Epoch(train) [%d][%d/%d]  step: %d  lr: %.4e  time: %.4f  loss: %.4f",
+                        epoch + 1, iteration, len(loader), step, lr, seconds, batch_loss)
+            if step % log_every == 0:
+                if writer is not None:
+                    writer.add_scalar("train/loss", batch_loss, step)
+                    writer.add_scalar("train/lr", lr, step)
+                if scalar_log is not None:
+                    print(json.dumps({"mode": "train", "epoch": epoch + 1, "iter": iteration,
+                                      "step": step, "lr": lr, "time": seconds, "loss": batch_loss}), file=scalar_log)
 
     return reduce_loss_stats(running, len(loader), device, dist_enabled)
 
 
-@torch.no_grad()
-def validate_one_epoch(
-    model: torch.nn.Module,
-    loader: DataLoader,
-    criterion: torch.nn.Module,
-    device: torch.device,
-    dist_enabled: bool,
-) -> float:
-    model.eval()
-    running = 0.0
-    for images, masks in loader:
-        images = images.to(device, non_blocking=True)
-        masks = masks.to(device, non_blocking=True)
-        outputs = model(images)
-        loss = criterion(outputs, masks)
-        running += loss.item()
-
-    return reduce_loss_stats(running, len(loader), device, dist_enabled)
-
-
-def setup_model_optimizer(config: Dict, device: torch.device, dist_info: Dict):
+def setup_model_optimizer(config: Dict, device: torch.device, dist_info: Dict, pretrained: bool):
     model = build_model(
         config["model"]["name"],
         int(config["model"]["in_channels"]),
         int(config["model"]["out_channels"]),
+        pretrained=pretrained,
+        encoder_weights=config["model"].get("encoder_weights"),
     ).to(device)
 
     if dist_info["enabled"]:
@@ -240,71 +241,24 @@ def save_loss_curve(train_losses: List[float], val_losses: List[float], save_pat
     plt.close(fig)
 
 
-def save_pred_samples(
-    model: torch.nn.Module,
-    val_loader: DataLoader,
-    device: torch.device,
-    epoch: int,
-    save_path: str,
-    num_samples: int = 3,
-) -> None:
-    model.eval()
-    images, masks = next(iter(val_loader))
-    num_samples = min(num_samples, images.shape[0])
-    images = images[:num_samples].to(device)
-    masks = masks[:num_samples].to(device)
-
-    with torch.no_grad():
-        preds = model(images)
-    images = images.cpu()
-    masks = masks.cpu()
-    preds = preds.cpu()
-
-    fig, axes = plt.subplots(num_samples, 3, figsize=(10, 3.5 * num_samples))
-    if num_samples == 1:
-        axes = axes.reshape(1, -1)
-
-    for i in range(num_samples):
-        img = images[i]
-        in_c = img.shape[0]
-        if in_c >= 3:
-            disp = img[:3].permute(1, 2, 0).numpy()
-            disp = (disp - disp.min()) / (disp.max() - disp.min() + 1e-8)
-        else:
-            disp = img[0].numpy()
-        axes[i, 0].imshow(disp, cmap="gray" if in_c < 3 else None)
-        axes[i, 0].set_title(f"Image (bands={in_c})")
-        axes[i, 0].axis("off")
-
-        axes[i, 1].imshow(masks[i, 0].numpy(), cmap="gray")
-        axes[i, 1].set_title("Ground Truth")
-        axes[i, 1].axis("off")
-
-        pred_mask = (torch.sigmoid(preds[i, 0]) > 0.5).float().numpy()
-        axes[i, 2].imshow(pred_mask, cmap="gray")
-        axes[i, 2].set_title("Prediction")
-        axes[i, 2].axis("off")
-
-    plt.suptitle(f"Epoch {epoch} — Validation Predictions")
-    plt.tight_layout()
-    fig.savefig(save_path, dpi=150)
-    plt.close(fig)
-
-
-def train() -> None:
-    config = parse_and_load_config()
-    dist_info = init_distributed(config)
-    main_process = is_main_process(dist_info)
+def run_training(config: Dict, dist_info: Dict, resources: ExitStack, logger=None, scalar_log=None) -> None:
+    main_process = logger is not None
     device = pick_device(config, dist_info)
 
     seed = int(config["train"].get("seed", 42)) + int(dist_info.get("rank", 0))
     set_seed(seed)
 
-    channel_order = maybe_report_channel_order(config, main_process)
+    channel_order = maybe_report_channel_order(config, logger)
 
     train_loader, val_loader, train_sampler = build_dataloaders(config, dist_info, channel_order)
-    model, optimizer, criterion = setup_model_optimizer(config, device, dist_info)
-    criterion = criterion.to(device)
+    val_threshold = float(config.get("validation", {}).get("threshold", 0.5))
+    if not 0.0 <= val_threshold <= 1.0:
+        raise ValueError("validation.threshold must be between 0 and 1")
+
+    viz_cfg = config.get("visualization", {})
+    save_visuals = main_process and not viz_cfg.get("disabled", False)
+    viz_dir = _resolve_viz_dir(config) if save_visuals else ""
+    fixed_indices = resolve_fixed_samples(val_loader.dataset, viz_cfg.get("fixed_samples", [])) if save_visuals else []
 
     save_dir = config["checkpoint"]["save_dir"]
     save_prefix = config["checkpoint"]["save_prefix"]
@@ -315,23 +269,31 @@ def train() -> None:
         save_dir=save_dir,
         save_prefix=save_prefix,
     )
+    model, optimizer, criterion = setup_model_optimizer(config, device, dist_info, pretrained=not resume_path)
+    criterion = criterion.to(device)
 
     start_epoch = 0
+    global_step = 0
     best_loss = float("inf")
     train_losses: List[float] = []
     val_losses: List[float] = []
-    if resume_path and isinstance(resume_path, str):
+    saved_schedule = None
+    if resume_path:
         ckpt = load_checkpoint(resume_path, model, optimizer=optimizer, scheduler=None, map_location="cpu")
         start_epoch = int(ckpt.get("epoch", -1)) + 1
+        saved_step = ckpt.get("global_step")
+        global_step = int(saved_step) if saved_step is not None else start_epoch * len(train_loader)
         best_loss = float(ckpt.get("best_val_loss", float("inf")))
         train_losses = ckpt.get("train_losses") or []
         val_losses = ckpt.get("val_losses") or []
+        saved_schedule = ckpt.get("scheduler_state_dict")
         if main_process:
-            print(f"[恢复训练] checkpoint={resume_path} | start_epoch={start_epoch}")
+            logger.info("Resume from %s. Completed epochs: %d, updates: %d", resume_path, start_epoch, global_step)
 
+    epochs = int(config["train"]["epochs"])
+    lr_schedule = build_lr_schedule(config, (epochs - start_epoch) * len(train_loader), global_step, saved_schedule)
     if main_process:
-        print(
-            "[训练配置] "
+        logger.info(
             f"model={config['model']['name']} | "
             f"loss={config['loss']['name']} | "
             f"optimizer={config['optimizer']['name']} | "
@@ -339,11 +301,25 @@ def train() -> None:
             f"ddp={dist_info['enabled']} | "
             f"world_size={dist_info['world_size']}"
         )
+        logger.info("Training samples: %d, validation samples: %d, batches per epoch: %d",
+                    len(train_loader.dataset), len(val_loader.dataset), len(train_loader))
+        logger.info("LR schedule: %s, base_lr: %.4e, min_lr: %.4e, start_step: %d, planned_updates: %d",
+                    lr_schedule.name, lr_schedule.base_lr, lr_schedule.min_lr,
+                    lr_schedule.start_step + 1, lr_schedule.total_steps)
 
-    viz_disabled = bool(config.get("visualization", {}).get("disabled", False))
-    viz_dir = _resolve_viz_dir(config) if (main_process and not viz_disabled) else ""
+    tb_cfg = config.get("tensorboard", {})
+    log_every = int(tb_cfg.get("log_every", 50))
+    if log_every < 1:
+        raise ValueError("tensorboard.log_every must be positive")
+    writer = None
+    if main_process and tb_cfg.get("enabled", False) and start_epoch < epochs:
+        from torch.utils.tensorboard import SummaryWriter
 
-    epochs = int(config["train"]["epochs"])
+        timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        log_dir = os.path.join(tb_cfg.get("log_dir", "runs"), save_prefix, timestamp)
+        writer = resources.enter_context(SummaryWriter(log_dir=log_dir))
+        logger.info("TensorBoard log directory: %s", log_dir)
+
     for epoch in range(start_epoch, epochs):
         if train_sampler is not None:
             train_sampler.set_epoch(epoch)
@@ -355,11 +331,17 @@ def train() -> None:
             criterion,
             device,
             epoch,
-            epochs,
-            main_process,
             dist_info["enabled"],
+            global_step,
+            log_every,
+            lr_schedule,
+            logger,
+            writer,
+            scalar_log,
         )
-        avg_val_loss = validate_one_epoch(model, val_loader, criterion, device, dist_info["enabled"])
+        global_step += len(train_loader)
+        val_metrics = validate_one_epoch(model, val_loader, criterion, device, dist_info["enabled"], val_threshold)
+        avg_val_loss = val_metrics["loss"]
 
         train_losses.append(avg_train_loss)
         val_losses.append(avg_val_loss)
@@ -375,40 +357,78 @@ def train() -> None:
                 epoch=epoch,
                 model=model,
                 optimizer=optimizer,
-                scheduler=None,
+                scheduler=lr_schedule,
                 best_val_loss=best_loss,
                 latest_val_loss=avg_val_loss,
                 config=config,
                 is_best=is_best,
                 train_losses=train_losses,
                 val_losses=val_losses,
+                global_step=global_step,
             )
-            print(
-                f"-> Epoch {epoch + 1}/{epochs} | "
-                f"Train Loss: {avg_train_loss:.4f} | "
-                f"Val Loss: {avg_val_loss:.4f} | "
-                f"latest={latest_path}"
-            )
+            logger.info("Epoch(val) [%d][%d/%d]  train_loss: %.4f  %s", epoch + 1,
+                        len(val_loader), len(val_loader), avg_train_loss,
+                        "  ".join(f"{name}: {value:.4f}" for name, value in val_metrics.items()))
+            logger.info("Latest checkpoint: %s", latest_path)
             if best_path:
-                print(f"[最优刷新] best checkpoint saved at: {best_path}")
+                logger.info("Best checkpoint: %s", best_path)
 
-            if not viz_disabled:
+            if scalar_log is not None:
+                print(json.dumps({"mode": "val", "epoch": epoch + 1, "step": epoch + 1, "global_step": global_step,
+                                  "train_loss": avg_train_loss, **val_metrics}), file=scalar_log)
+
+            if writer is not None:
+                writer.add_scalar("epoch/train_loss", avg_train_loss, epoch + 1)
+                for name, value in val_metrics.items():
+                    writer.add_scalar(f"val/{name}", value, epoch + 1)
+
+            if save_visuals:
                 os.makedirs(viz_dir, exist_ok=True)
-                save_loss_curve(train_losses, val_losses,
-                                os.path.join(viz_dir, "loss_curve.png"))
-                if (epoch + 1) % 10 == 0:
-                    save_pred_samples(
-                        model.module if dist_info["enabled"] else model,
-                        val_loader,
-                        device,
-                        epoch + 1,
-                        os.path.join(viz_dir, f"pred_epoch_{epoch + 1}.png"),
-                    )
+                save_loss_curve(train_losses, val_losses, os.path.join(viz_dir, "loss_curve.png"))
+                indices = fixed_indices or range(min(3, len(val_loader.dataset)))
+                save_pred_samples(
+                    model,
+                    val_loader.dataset,
+                    indices,
+                    device,
+                    val_threshold,
+                    epoch + 1,
+                    os.path.join(viz_dir, f"pred_epoch_{epoch + 1}.png"),
+                    writer=writer,
+                    global_step=global_step,
+                )
+
+            if writer is not None:
+                writer.flush()
 
         if dist_info["enabled"]:
             dist.barrier()
 
-    cleanup_distributed(dist_info)
+
+def train() -> None:
+    args = build_arg_parser().parse_args()
+    args.config = config_path_for(args.config, args.work_dir)
+    config = load_config(args)
+    dist_info = init_distributed(config)
+    with ExitStack() as resources:
+        resources.callback(cleanup_distributed, dist_info)
+        main_process = is_main_process(dist_info)
+        work_dir = select_work_dir(config, args.config, args.work_dir, training=True) if main_process else None
+        if dist_info["enabled"]:
+            paths = [work_dir]
+            dist.broadcast_object_list(paths, src=0)
+            work_dir = paths[0]
+        configure_work_dir(config, work_dir)
+
+        logger = resources.enter_context(experiment_logger(work_dir, "train")) if main_process else None
+        scalar_log = None
+        if main_process and work_dir is not None:
+            logger.info("Work directory: %s", work_dir)
+            logger.info("Saved configuration: %s", save_config(config, work_dir))
+            scalar_path = work_dir / "vis_data" / "scalars.json"
+            scalar_path.parent.mkdir(exist_ok=True)
+            scalar_log = resources.enter_context(scalar_path.open("a", encoding="utf-8", buffering=1))
+        run_training(config, dist_info, resources, logger, scalar_log)
 
 
 if __name__ == "__main__":

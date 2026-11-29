@@ -18,10 +18,11 @@ class DoubleConv(nn.Module):
         return self.double_conv(x)
 
 class ResNet101UNet(nn.Module):
-    def __init__(self, in_channels=4, out_channels=1):
+    def __init__(self, in_channels=4, out_channels=1, *, pretrained=True):
         super().__init__()
 
-        resnet = models.resnet101(weights=models.ResNet101_Weights.IMAGENET1K_V1)
+        weights = models.ResNet101_Weights.IMAGENET1K_V1 if pretrained else None
+        resnet = models.resnet101(weights=weights)
 
         if in_channels != 3:
             old_conv = resnet.conv1

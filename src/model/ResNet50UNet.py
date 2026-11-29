@@ -19,10 +19,13 @@ class DoubleConv(nn.Module):
 
 
 class ResNet50UNet(nn.Module):
-    def __init__(self, in_channels=4, out_channels=1):
+    def __init__(self, in_channels=4, out_channels=1, *, pretrained=True, encoder_weights=None):
         super().__init__()
 
-        resnet = models.resnet50(weights=models.ResNet50_Weights.IMAGENET1K_V2)
+        weights = models.ResNet50_Weights.IMAGENET1K_V2 if pretrained and not encoder_weights else None
+        resnet = models.resnet50(weights=weights)
+        if pretrained and encoder_weights:
+            resnet.load_state_dict(torch.load(encoder_weights, map_location="cpu", weights_only=True))
 
         if in_channels != 3:
             old_conv = resnet.conv1
