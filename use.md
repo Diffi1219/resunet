@@ -135,7 +135,7 @@ work_dir/pvseg_resnet50/
 ```bat
 conda activate "E:\zyworkspace\conda_envs\resunet"
 cd /d "E:\zyworkspace\project\codes\dis\resunet"
-tensorboard --logdir work_dir/pvseg_resnet50 --host 127.0.0.1 --port 6006 --samples_per_plugin=images=5000
+tensorboard --logdir work_dir/pvseg_resnet50 --host 127.0.0.1 --port 6006 --samples_per_plugin=images=20
 ```
 
 保持这个终端运行，在浏览器打开 [TensorBoard](http://127.0.0.1:6006)。
@@ -144,7 +144,7 @@ tensorboard --logdir work_dir/pvseg_resnet50 --host 127.0.0.1 --port 6006 --samp
 - **Images** 中的 `val/fixed_samples` 每个 epoch 写入一次，Step 滑块显示验证的轮次 `1、2、3…`。四张固定图各占一行，依次为原图、GT、预测掩码和叠加图。绿色表示仅 GT、红色表示仅预测、黄色表示两者重合。对应 PNG 位于 `vis_data/vis_image/pvseg/pred_epoch_<轮数>.png`。
 - `vis_data/scalars.json` 中，验证记录的 `step` 表示轮次，`global_step` 记录累计优化器更新数。续训会追加文本和标量日志，TensorBoard 在 `vis_data/tensorboard/` 下生成新的事件子目录，轮数和更新步数从 checkpoint 接续。
 
-`--samples_per_plugin=images=5000` 可让 TensorBoard 保留当前测试集全部 4802 个预测步数。[TensorBoard 采样说明](https://github.com/tensorflow/tensorboard#is-my-data-being-downsampled-am-i-really-seeing-all-the-data)
+`--samples_per_plugin=images=20` 让 TensorBoard 保留当前测试配置写入的 20 个预测步数；修改 `predict.tensorboard_max_images` 时应同步调整该参数。[TensorBoard 采样说明](https://github.com/tensorflow/tensorboard#is-my-data-being-downsampled-am-i-really-seeing-all-the-data)
 
 ## 5. 测试集推理与评估
 
@@ -156,9 +156,9 @@ python predict.py --config configs/pvseg_resnet50.yaml
 
 测试默认加载 `train/weights/` 下的最佳 checkpoint，使用配置中的测试标签在内存里计算逐图平均的 IoU、F1、Precision 和 Recall。指标写入 `test/predict.log` 和 TensorBoard 的 `test/mean_*`，默认跳过无光伏标注的图块。使用 `--input-dir` 指定其他影像时，可加 `--true-dir` 指向对应标签。
 
-在 **Images** 中选择 `test/predictions` 查看二值预测掩码。图片的 Step 是按文件名排序后的测试影像序号，可在 `test/predict.log` 中查到对应文件名。默认只把预测掩码写入 TensorBoard 事件。
+在 **Images** 中选择 `test/predictions` 查看测试结果三联图：原图、Ground Truth 和在原图上用绿色标出预测区域的重叠图。默认只记录按文件名排序后的前 20 张测试图，数量由 `predict.tensorboard_max_images` 控制。图片的 Step 是测试影像序号，可在 `test/predict.log` 中查到对应文件名。
 
-需要导出 GeoTIFF 时，在配置中将 `predict.save_masks` 改为 `true`，再运行同一条测试命令。`predict.output_dir: predictions` 对应 `test/predictions/`，`evaluate.pred_dir` 也从该目录读取掩码。需要单独评估已导出的掩码时，执行下方命令，评估日志和图表保存在 `test/`。
+当前 `predict.save_masks: true`，会导出完整 GeoTIFF，同时只把前 20 张预测结果写入 TensorBoard。只需要查看指标和预览、不导出掩膜时，可将 `predict.save_masks` 改为 `false`。`predict.output_dir: predictions` 对应 `test/predictions/`，`evaluate.pred_dir` 也从该目录读取掩码。只有采用文件级评估时，才需要执行下方命令，评估日志和图表保存在 `test/`。
 
 ```bat
 python evaluate.py --config configs/pvseg_resnet50.yaml

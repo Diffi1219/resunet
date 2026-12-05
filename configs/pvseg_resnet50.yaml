@@ -58,7 +58,8 @@ distributed:
 
 predict:
   input_dir: null  # Falls back to data.test_img.
-  save_masks: false  # Predictions go to TensorBoard by default.
+  save_masks: true  # Export test masks and log prediction reviews.
+  tensorboard_max_images: 20  # Log the first twenty test prediction reviews.
   output_dir: predictions
   threshold: 0.5
   checkpoint_type: best

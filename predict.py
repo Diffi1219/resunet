@@ -13,7 +13,7 @@ from osgeo import gdal
 
 from src.config_io import load_yaml_config
 from src.experiment import config_path_for, configure_test_work_dir, experiment_logger, select_work_dir
-from src.mask_metrics import MaskEvaluator
+from src.mask_metrics import MaskEvaluator, read_single_band
 from src.training.checkpoint import best_checkpoint_path, latest_checkpoint_path, resolve_resume_path
 from src.training.factories import build_model
 from src.training.rgb_check import inspect_training_channel_order, resolve_channel_order
@@ -84,6 +84,61 @@ def apply_channel_policy(chw: np.ndarray, channel_order: str, in_channels: int) 
         hwc[:, :, :3] = hwc[:, :, :3][:, :, ::-1]
 
     return hwc
+
+
+def to_display_rgb(image_hwc: np.ndarray) -> np.ndarray:
+    image = np.asarray(image_hwc)
+    if image.ndim == 2:
+        image = image[..., np.newaxis]
+    if image.ndim != 3:
+        raise ValueError(f"Unsupported display image shape: {image.shape}")
+
+    if image.shape[2] >= 3:
+        rgb = image[..., :3]
+    else:
+        rgb = np.repeat(image[..., :1], 3, axis=-1)
+
+    if np.issubdtype(image.dtype, np.integer):
+        scale = float(np.iinfo(image.dtype).max)
+    else:
+        finite = rgb[np.isfinite(rgb)]
+        maximum = float(finite.max()) if finite.size else 1.0
+        scale = maximum if maximum > 1.0 else 1.0
+
+    rgb_float = np.nan_to_num(rgb.astype(np.float32) / max(scale, 1.0))
+    return np.clip(rgb_float * 255.0, 0, 255).astype(np.uint8)
+
+
+def make_prediction_review(image_hwc: np.ndarray, pred_mask: np.ndarray, true_mask=None) -> np.ndarray:
+    original = to_display_rgb(image_hwc)
+    overlay = original.copy()
+    overlay[pred_mask > 0] = (0, 255, 0)
+
+    if true_mask is not None and np.asarray(true_mask).shape == pred_mask.shape:
+        ground_truth = ((np.asarray(true_mask) > 0).astype(np.uint8) * 255)
+        ground_truth = np.repeat(ground_truth[..., np.newaxis], 3, axis=-1)
+    else:
+        ground_truth = np.zeros_like(original)
+
+    panels = (original, ground_truth, overlay)
+    titles = ("Original", "Ground Truth", "Prediction overlay")
+    height, width = original.shape[:2]
+    header = 28
+    canvas = np.full((height + header, width * len(panels), 3), 30, dtype=np.uint8)
+    for column, (title, panel) in enumerate(zip(titles, panels)):
+        left = column * width
+        canvas[header:height + header, left:left + width] = panel
+        cv2.putText(
+            canvas,
+            title,
+            (left + 8, 20),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (255, 255, 255),
+            1,
+            cv2.LINE_AA,
+        )
+    return canvas
 
 
 def save_mask_as_tif(save_path: str, mask: np.ndarray, projection: str, geotransform) -> None:
@@ -202,6 +257,9 @@ def run_prediction(args, train_cfg, logger, *, separate_test_dir=False) -> None:
         output_dir = predict_cfg.get("output_dir", "data/predictions")
     if output_dir:
         os.makedirs(output_dir, exist_ok=True)
+    tensorboard_max_images = int(predict_cfg.get("tensorboard_max_images", 20))
+    if tensorboard_max_images < 0:
+        raise ValueError("predict.tensorboard_max_images must be zero or greater")
 
     true_dir = args.true_dir
     if true_dir is None and args.input_dir is None:
@@ -274,7 +332,14 @@ def run_prediction(args, train_cfg, logger, *, separate_test_dir=False) -> None:
                 pred_mask = apply_morphology(pred_mask, kernel_size=max(1, morph_kernel))
 
             stem = Path(img_name).stem
-            writer.add_image("test/predictions", pred_mask, idx, dataformats="HW")
+            if idx <= tensorboard_max_images:
+                true_mask = None
+                if true_dir:
+                    true_path = os.path.join(true_dir, f"{stem}{true_suffix}")
+                    if os.path.isfile(true_path):
+                        true_mask = read_single_band(true_path)
+                review = make_prediction_review(image_hwc, pred_mask, true_mask)
+                writer.add_image("test/predictions", review, idx, dataformats="HWC")
             if evaluator is not None:
                 evaluator.update(pred_mask, f"{stem}{true_suffix}")
             if output_dir:
